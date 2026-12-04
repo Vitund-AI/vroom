@@ -200,7 +200,10 @@ like `/dev/sdb` that has come to mean a different disk is refused.
 A spill file is made by the daemon, must not exist beforehand, and has no
 name while it is in use (`df` counts it, `ls` does not show it), so it is
 gone when the daemon is, however that happens. It needs a filesystem that
-can do direct I/O, which rules out tmpfs.
+can do direct I/O. Recent kernels allow that on tmpfs, but tmpfs is RAM: a
+swap device that spills there puts the pages back into the memory they
+were swapped out of, so do not use it for swap. For a raw device that is
+not swap it works, and only moves the overflow from the card to RAM.
 When the card passes 90% full, pages move to the file: the oldest first,
 but not those that have been read since the last time round, so what is
 read again and again stays on the card and what is written and left alone
