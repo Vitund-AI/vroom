@@ -383,6 +383,14 @@ stats)
 					printf "  %-12s %s writes have had to wait for room on the card\n", "housekeeping", (v["WAITS"] > 0 ? count(v["WAITS"]) : "no")
 				if (v["SPILL_BYTES"] > 0 && "SPARED" in v)
 					printf "  %-12s %s pages due to go to disk were kept on the card, having been read lately\n", "spilling", (v["SPARED"] > 0 ? count(v["SPARED"]) : "no")
+				if ("READAHEAD" in v && v["READAHEAD"] == 0)
+					printf "  %-12s %s single reads of the disk; reading ahead is turned off\n", "disk reads", count(v["SPILL_SINGLE_READS"])
+				else if ("READAHEAD_LOADS" in v && v["READAHEAD_LOADS"] + v["SPILL_SINGLE_READS"] > 0) {
+					printf "  %-12s %s single, %s of a whole segment (%s of them of one read whole before), which answered %s reads more", "disk reads", count(v["SPILL_SINGLE_READS"]), count(v["READAHEAD_LOADS"]), count(v["READAHEAD_AGAIN"]), count(v["READAHEAD_HITS"])
+					if (v["READAHEAD_WHOLE_NS"] > 0 && v["SPILL_SINGLE_NS"] > 0)
+						printf "; lately %.1f ms a segment, %.0f us a single read", v["READAHEAD_WHOLE_NS"] / 1e6, v["SPILL_SINGLE_NS"] / 1e3
+					printf "\n"
+				}
 				if (v["REFUSED"] > 0)
 					printf "  %-12s %d WRITES, because the store was full\n", "REFUSED", v["REFUSED"]
 			}

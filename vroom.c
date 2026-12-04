@@ -468,9 +468,15 @@ static struct {
 		uint32_t seg;
 		uint64_t seq, used; /* which writing of that segment; when last used */
 		int valid, loading;
+		uint32_t hits; /* reads it has answered since it was read in */
 		char *buf;
 	} held[16];
+	int nheld; /* how many of them are in use: none with VROOM_NO_READAHEAD */
 	uint64_t held_clock, held_hits;
+	uint64_t ra_loads, ra_again, ra_single; /* whole segments read; of those, read before as they are now; reads of single stretches */
+	uint64_t *ra_seq; /* the writing of a spill segment that was last read whole */
+	uint64_t ra_yield; /* reads a segment read whole has lately answered before it was pushed out, times 16 */
+	uint64_t ra_whole_ns, ra_single_ns; /* what a whole segment and a single stretch have lately cost to read */
 	pthread_cond_t wake, room; /* work for the keeper; room made for writers */
 	int stuck;		   /* the keeper can free nothing more: the store is full */
 	int waiting;		   /* writes waiting for room */
@@ -772,7 +778,10 @@ static void cs_init(void)
 	cs.hits = calloc(all, 1);
 	cs.touched = calloc(all, sizeof *cs.touched);
 	cs.lastoff = calloc(all, sizeof *cs.lastoff);
-	for (int i = 0; spill_path && i < 16; i++)
+	cs.ra_seq = calloc(all, sizeof *cs.ra_seq);
+	cs.ra_yield = 128 * 16; /* until there is something to go by, as it always was */
+	cs.nheld = getenv("VROOM_NO_READAHEAD") ? 0 : 16;
+	for (int i = 0; spill_path && i < cs.nheld; i++)
 		if (posix_memalign(&p, BLK, SEG))
 			die("out of memory for the spill read-ahead");
 		else
@@ -842,7 +851,7 @@ static void seg_free(uint32_t s)
 /* What we hold of a spill segment is no longer what the file holds. */
 static void held_drop(uint32_t s)
 {
-	for (int i = 0; i < 16; i++)
+	for (int i = 0; i < cs.nheld; i++)
 		if (cs.held[i].seg == s)
 			cs.held[i].valid = 0, cs.held[i].seq = 0;
 }
@@ -1821,7 +1830,7 @@ static int rescue(uint64_t lpn, char *p)
 		else if (cs.rloc[id] == e && cs.rnon[id] == non && cs.seq[E_OFF(e) / SEG] == seq) {
 			size_t blk = (skew + (bit >> 3)) & ~(size_t)(BLK - 1);
 			mended = !spill_io(1, ct.fix + blk, BLK, at + blk);
-			for (int k = 0; k < 16; k++)
+			for (int k = 0; k < cs.nheld; k++)
 				if (cs.held[k].valid && cs.held[k].seg == E_OFF(e) / SEG)
 					cs.held[k].valid = 0;
 		}
@@ -2003,7 +2012,7 @@ static int cs_read(uint64_t off, char *buf, size_t len)
 		cs.touched[g] = cs.clock;
 		if ((end - 1) / SEG == g) {
 			struct held *h = NULL, *spare = NULL;
-			for (int k = 0; k < 16; k++) {
+			for (int k = 0; k < cs.nheld; k++) {
 				struct held *c = &cs.held[k];
 				if (c->valid && c->seg == g && c->seq == cs.seq[g])
 					h = c;
@@ -2013,6 +2022,7 @@ static int cs_read(uint64_t off, char *buf, size_t len)
 			if (h) { /* already in memory */
 				memcpy(ct.stage + in, h->buf + in_seg, end - start);
 				h->used = ++cs.held_clock;
+				h->hits++;
 				cs.held_hits++;
 				in += end - start;
 				continue;
@@ -2024,12 +2034,33 @@ static int cs_read(uint64_t off, char *buf, size_t len)
 				cs.hits[g] = 1;
 			cs.lastoff[g] = end - (uint64_t)g * SEG;
 			/* a read that already takes in a good stretch gains nothing from more */
-			if (cs.hits[g] >= 3 && !load && spare && end - start <= 65536) {
+			/*
+			 * One that was read whole as it is now, and has since been
+			 * pushed out by others, is read whole again only while that
+			 * pays: while a segment read whole has lately answered, before
+			 * being pushed out, twice as many reads as it costs single
+			 * ones, by what each has lately taken on this disk. With more
+			 * readers than there are places each segment is otherwise
+			 * fetched many times over for a few pages apiece. Twice, since
+			 * a whole read also holds up the others waiting on the disk:
+			 * at once over, four readers of a SATA disk were little helped.
+			 */
+			uint64_t need = cs.ra_single_ns ? (cs.ra_whole_ns + cs.ra_single_ns - 1) / cs.ra_single_ns : 3;
+			need = need < 3 ? 3 : need > 128 ? 128 : need;
+			int again = cs.ra_seq[g] == cs.seq[g];
+			if (cs.hits[g] >= 3 && !load && spare && end - start <= 65536 &&
+			    (!again || cs.ra_yield >= need * 16 * 2)) {
+				if (spare->seq) /* it held one: what that was worth */
+					cs.ra_yield = (cs.ra_yield * 15 + (uint64_t)spare->hits * 16) / 16;
 				load = spare;
 				*load = (struct held){ .seg = g, .seq = cs.seq[g], .loading = 1, .buf = spare->buf };
 				load_from = in_seg, load_to = in, load_len = end - start;
 				load_span = (cs.used[g] + BLK - 1) & ~(size_t)(BLK - 1);
 				cs.pins[g]++;
+				cs.ra_loads++;
+				if (cs.ra_seq[g] == cs.seq[g])
+					cs.ra_again++;
+				cs.ra_seq[g] = cs.seq[g];
 				in += end - start;
 				continue;
 			}
@@ -2049,13 +2080,19 @@ static int cs_read(uint64_t off, char *buf, size_t len)
 		for (uint64_t s2 = start / SEG; s2 <= (end - 1) / SEG; s2++)
 			cs.pins[s2]++;
 		in = al + sp[nsp++].span;
+		cs.ra_single++;
 	}
 	pthread_mutex_unlock(&cs.lock);
+	uint64_t t_single = nsp ? now_ns() : 0, t_whole = 0;
 	for (size_t k = 0; k < nsp; k++)
 		if (!bad)
 			bad = spill_io(0, ct.stage + sp[k].to, sp[k].span, sp[k].at);
+	if (nsp)
+		t_single = (now_ns() - t_single) / nsp;
 	if (load) {
+		t_whole = now_ns();
 		int failed = spill_io(0, load->buf, load_span, (uint64_t)(load->seg - cs.nseg) * SEG);
+		t_whole = now_ns() - t_whole;
 		if (!failed)
 			memcpy(ct.stage + load_to, load->buf + load_from, load_len);
 		bad |= failed;
@@ -2064,10 +2101,14 @@ static int cs_read(uint64_t off, char *buf, size_t len)
 		load->loading = 0;
 		load->valid = !failed && load->seq == cs.seq[load->seg] && cs.state[load->seg] == SEG_CLOSED;
 		load->used = ++cs.held_clock;
+		if (!failed)
+			cs.ra_whole_ns = cs.ra_whole_ns ? (cs.ra_whole_ns * 7 + t_whole) / 8 : t_whole;
 		pthread_mutex_unlock(&cs.lock);
 	}
 	if (nsp) {
 		pthread_mutex_lock(&cs.lock);
+		if (!bad)
+			cs.ra_single_ns = cs.ra_single_ns ? (cs.ra_single_ns * 7 + t_single) / 8 : t_single;
 		for (size_t k = 0; k < nsp; k++)
 			for (uint64_t g = sp[k].start / SEG; g <= (sp[k].end - 1) / SEG; g++)
 				cs.pins[g]--;
@@ -2385,6 +2426,7 @@ static void *stat_thread(void *arg)
 		uint64_t inlined = cs.inlined;
 		uint64_t recs = cs.recs, waits = cs.waits, reread = cs.reread, mended = cs.mended, lost = cs.lost;
 		uint64_t held = (uint64_t)(cs.nseg - cs.nfree) * SEG;
+		uint64_t ra[7] = { cs.ra_loads, cs.ra_again, cs.ra_single, cs.held_hits, cs.ra_whole_ns, cs.ra_single_ns, cs.nheld };
 		pthread_mutex_unlock(&cs.lock);
 		int pct = bytes * 100 / phys_size;
 
@@ -2417,6 +2459,12 @@ static void *stat_thread(void *arg)
 				(unsigned long long)spill_size, (unsigned long long)recs,
 				(unsigned long long)waits, (unsigned long long)spared, (unsigned long long)freshb,
 				(unsigned long long)deferred, (unsigned long long)squeezed, (unsigned long long)inlined);
+		if (spill_fd >= 0)
+			fprintf(f, "READAHEAD=%llu\nREADAHEAD_LOADS=%llu\nREADAHEAD_AGAIN=%llu\nREADAHEAD_HITS=%llu\n"
+				   "SPILL_SINGLE_READS=%llu\nREADAHEAD_WHOLE_NS=%llu\nSPILL_SINGLE_NS=%llu\n",
+				(unsigned long long)ra[6], (unsigned long long)ra[0], (unsigned long long)ra[1],
+				(unsigned long long)ra[3], (unsigned long long)ra[2], (unsigned long long)ra[4],
+				(unsigned long long)ra[5]);
 		if (cratio || sealed)
 			fprintf(f, "REREAD=%llu\nMENDED=%llu\nUNREADABLE=%llu\n", (unsigned long long)reread,
 				(unsigned long long)mended, (unsigned long long)lost);
@@ -3552,6 +3600,25 @@ static int put_pages(int fd, uint64_t blk, unsigned n, int bump)
 	return err;
 }
 
+/* One of several reading through the pages in order together: every step-th page from its own start. */
+struct walk {
+	int fd;
+	uint64_t from, to, step;
+};
+
+static void *walk_reader(void *arg)
+{
+	struct walk *w = arg;
+	char want[BLK], got[BLK];
+
+	for (uint64_t c = w->from; c < w->to; c += w->step) {
+		pattern(want, c, tver[c]);
+		if (nbd_io(w->fd, NBD_CMD_READ, c * BLK, got, BLK) || memcmp(want, got, BLK))
+			die("selftest: MISMATCH reading through spilled pages together, near block %llu", (unsigned long long)c);
+	}
+	return NULL;
+}
+
 static void check_pages(int fd, uint64_t blk, unsigned n, const char *when)
 {
 	for (unsigned i = 0; i < n; i++)
@@ -3896,6 +3963,23 @@ static void selftest_compress(int threads)
 		printf("4K in order       %7.0f IOPS  (1 thread; %llu disk reads for %llu pages)\n",
 		       walk / (now() - t), (unsigned long long)(perf[P_DISK_READ].ops - dr0),
 		       (unsigned long long)walk);
+		if (threads > 1) { /* and several at once, each a little behind the last: more than there are places for */
+			struct walk w[MAX_THREADS];
+			uint64_t l0 = cs.ra_loads, a0 = cs.ra_again;
+			dr0 = perf[P_DISK_READ].ops;
+			t = now();
+			for (int i = 0; i < threads; i++) {
+				w[i] = (struct walk){ fds[i], i, walk, threads };
+				pthread_create(&tc[i], NULL, walk_reader, &w[i]);
+			}
+			for (int i = 0; i < threads; i++)
+				pthread_join(tc[i], NULL);
+			printf("4K in order       %7.0f IOPS  (%d threads; %llu disk reads for %llu pages; "
+			       "%llu segments read whole, %llu of them again)\n",
+			       walk / (now() - t), threads, (unsigned long long)(perf[P_DISK_READ].ops - dr0),
+			       (unsigned long long)walk, (unsigned long long)(cs.ra_loads - l0),
+			       (unsigned long long)(cs.ra_again - a0));
+		}
 		(void)hits0;
 		/* Free the newest half, which is what is in VRAM: the spilled pages should come back. */
 		uint64_t half = npages / 2 & ~63ULL;
