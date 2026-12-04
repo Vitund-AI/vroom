@@ -48,7 +48,8 @@ GPU, so what a bigger card buys is capacity.
 - gcc and make to build
 
 Tested on Ubuntu 26.04 with kernel 7.0 and NVIDIA driver 595 (open kernel
-modules): in daily use as swap on an RTX 3070, and the self-test on an RTX 4090.
+modules): in daily use as swap on an RTX 3070, plain and then compressed
+with a spill file, and the self-test on an RTX 4090.
 
 ## Install
 
@@ -147,7 +148,7 @@ swap         active    /dev/ublkb0    5000 MiB  swap, priority 100, 0 MiB used
 - `--boot` recreates the device at every boot. **Contents never survive a stop
   or reboot**: swap and filesystems are made fresh each time.
 
-## Compression and spilling to disk (experimental)
+## Compression and spilling to disk
 
 ```bash
 sudo vroomctl add swap --compress                        # device is 1.5x the VRAM
@@ -244,10 +245,14 @@ longer.
 Storing one copy has the side channel it has everywhere (KSM, deduplicating
 filesystems): a local user who can time their own swap-outs may be able to
 tell that a page they wrote was already held for someone else. The counts
-that would show it directly are readable by root only. It has had the self-test and a
-few live runs as swap (gigabytes of pages pushed out of a memory-limited
-process, part of them onto disk, all read back intact), not months of daily
-use: treat it as experimental.
+that would show it directly are readable by root only.
+
+It has been the only swap of a host running six VMs for five and a half
+days without a stop: a 16 GiB device with a spill file on an 8 GiB RTX 3070,
+holding about 10 GiB at 2.5x at the end, all of which went back into RAM
+intact when it was stopped. One stored page had a flipped bit in that time,
+which was found and put right. That is days, not months, and one machine:
+usable, with disk swap kept behind it as for any vroom device.
 
 `vroomctl stop NAME` and `start NAME` release and reclaim the VRAM without
 forgetting the definition, e.g. to lend the GPU to something else. `remove`
@@ -395,9 +400,9 @@ vroom next, disk last.
 
 Ideas, not promises, in the order they are likely to be done:
 
-1. **Soak the compressed store** on a real workload, and a stress test that
-   drives a machine deep into swap to see that the precautions against
-   deadlock hold.
+1. **A stress test** that drives a machine deep into swap, to see that the
+   precautions against deadlock hold, and a longer soak of the compressed
+   store than the days it has had.
 2. **Give VRAM back when something else wants it.** Watch how much of the
    card other programs are using and, between a high and a low mark, move
    pages to the spill file and release whole 256 MiB allocations, taking
