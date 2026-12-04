@@ -215,6 +215,20 @@ the card is full instead of being left to wait. Pages in the file are read
 at the disk's speed, so this is for the cold tail, not a replacement for
 the card.
 
+Pages being read back from the file in the order they went there are
+fetched a whole 1 MiB segment at a time, and up to 16 segments are kept in
+memory to answer the reads that follow. A segment that was pushed out by
+others is fetched whole again only while doing so has lately paid twice
+over, by what whole and single reads have taken on that disk; otherwise
+its pages are read singly. Several programs reading back at once from a
+slow disk used to fetch each segment many times over: four of them, with
+2.4 GiB on a SATA SSD, now take 51 s where they took 110 s, and on an NVMe
+SSD 10.5 s where they took 11 s. `VROOM_NO_READAHEAD=1` in the device's
+`/etc/vroom/NAME.conf` turns it off, which on that SATA disk was quicker
+still (38 s) and halved the longest waits for a single page, at the cost
+of one program reading back alone, which is then less than half as fast.
+`vroomctl stats` shows how many reads of each kind there have been.
+
 `vroomctl selftest --compress 1.5` on an RTX 4090, with test data that
 compresses 2.4x and in which one page in eight is a copy of another, so
 that it takes 2.8x less room:
