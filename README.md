@@ -257,6 +257,11 @@ As a raw block device on a second machine, a 4.4 GiB device on 2 GiB of
 VRAM was filled, a third of it overwritten three times and 100,000 single
 pages rewritten, with every block read back and compared after each step:
 none was wrong, with 700 MiB of it on the disk throughout.
+As swap there, four programs holding 5.6 GiB between them in a cgroup
+allowed 1 GiB, with data that does not compress, ran with 2.4 GiB on the
+disk and read every page back right. Only those programs were short of
+memory, not the machine, so this says nothing about the precautions against
+deadlock.
 
 `vroomctl stop NAME` and `start NAME` release and reclaim the VRAM without
 forgetting the definition, e.g. to lend the GPU to something else. `remove`
