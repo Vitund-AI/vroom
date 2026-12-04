@@ -253,6 +253,10 @@ holding about 10 GiB at 2.5x at the end, all of which went back into RAM
 intact when it was stopped. One stored page had a flipped bit in that time,
 which was found and put right. That is days, not months, and one machine:
 usable, with disk swap kept behind it as for any vroom device.
+As a raw block device on a second machine, a 4.4 GiB device on 2 GiB of
+VRAM was filled, a third of it overwritten three times and 100,000 single
+pages rewritten, with every block read back and compared after each step:
+none was wrong, with 700 MiB of it on the disk throughout.
 
 `vroomctl stop NAME` and `start NAME` release and reclaim the VRAM without
 forgetting the definition, e.g. to lend the GPU to something else. `remove`
