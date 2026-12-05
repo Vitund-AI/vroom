@@ -261,6 +261,22 @@ FILE` does the same count for pages of your own, and `bench/memsample.py`
 picks some out of a running program. `--algo lz4` and `--no-readahead`
 set either by hand.
 
+`vroomctl stats` ends its summary of a compressed device with advice when
+the figures suggest a different setting, and says nothing when they do
+not. Nothing is changed by it. It speaks up when:
+
+- writes have been refused, or pages are compressing so much less than the
+  `--ratio` promised that the device will be full well short of its size;
+- more than one write in a hundred has had to wait for room on the card;
+- more than half of what went to the spill has come back again, which
+  suggests the two marks are too close. They are 90% and 70% of the card,
+  and `VROOM_HIGH=` and `VROOM_LOW=` in `/etc/vroom/NAME.conf` move them;
+- most whole-segment reads of the spill are repeats on a disk where they
+  are dear;
+- settings were chosen by `--tune-once` under another driver or disk.
+
+The bounds in these are rules of thumb, picked by eye.
+
 `vroomctl selftest --compress 1.5` on an RTX 4090, with test data that
 compresses 2.4x and in which one page in eight is a copy of another, so
 that it takes 2.8x less room:

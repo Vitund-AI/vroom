@@ -423,9 +423,18 @@ stats)
 		swapkb=$(awk -v d="$DEV" '$1 == d { print $4 }' /proc/swaps)
 		mnt=''
 		if [ "$VROOM_MODE" = mount ] && is_mounted; then mnt=$VROOM_MOUNT; fi
+		# Settings chosen once by measuring, on what has since changed.
+		stale=''
+		if [ -n "$VROOM_TUNE" ]; then
+			if [ "$VROOM_TUNED_DRIVER" != "$(nv_version)" ]; then
+				stale="driver ${VROOM_TUNED_DRIVER:-unknown} (it is now $(nv_version))"
+			elif [ "$VROOM_TUNED_DISK" != "$(spill_disk "$VROOM_SPILL")" ]; then
+				stale="the spill on ${VROOM_TUNED_DISK:-another disk}"
+			fi
+		fi
 		# Sizes, rates and times are printed in whatever unit suits the number.
 		awk -v name="$name" -v dev="$DEV" -v sectors="$(cat "/sys/block/$kname/size")" \
-			-v swapkb="${swapkb:--1}" -v mnt="$mnt" '
+			-v swapkb="${swapkb:--1}" -v mnt="$mnt" -v promised="$VROOM_COMPRESS" -v stale="$stale" '
 		function size(b) {
 			if (b < 1024) return sprintf("%d B", b)
 			if (b < 1048576) return sprintf("%.3g KiB", b / 1024)
@@ -512,6 +521,32 @@ stats)
 			else if (v["CIPHER"] == "chacha20") c = "ChaCha20-Poly1305, key only in the daemon'\''s memory"
 			else if (v["CIPHER"] == "none") c = "none: pages are on the card as they are"
 			if (c != "") printf "  %-12s %s\n", "encryption", c
+			# What the figures above suggest changing. Nothing changes by itself. Each
+			# line is a rule of thumb with a bound picked by eye, not a measurement.
+			na = 0
+			if (v["COMPRESSED"]) {
+				b = v["STORED_BYTES"]; s = v["SPILLED_BYTES"]; p = v["PAGES"]
+				room = v["VRAM_BYTES"] * 0.9 + v["SPILL_BYTES"]
+				if (v["REFUSED"] > 0)
+					advice[++na] = "writes have been refused because the store was full: " (v["SPILL_BYTES"] > 0 ? "give it a larger spill (--spill-size) or a smaller --ratio" : "add a spill (--spill), or make it with a smaller --ratio")
+				else if (b + s >= 268435456 && p * 4096 / (b + s) < promised * 0.9 && p * 4096 / (b + s) * room < sectors * 512)
+					advice[++na] = sprintf("pages are coming to %.2fx, not the %.2fx its size counts on: at this rate it is full at about %s of the %s offered. %s", p * 4096 / (b + s), promised, size(p * 4096 / (b + s) * room), size(sectors * 512), (v["SPILL_BYTES"] > 0 ? "A larger spill (--spill-size) or a smaller --ratio would fit" : "A spill (--spill) or a smaller --ratio would fit"))
+				split(perf["req_write"], f, " ")
+				if (v["WAITS"] > 100 && f[2] > 0 && v["WAITS"] > f[2] / 100) {
+					if (v["SPILL_BYTES"] > 0 && v["SPILL_HIGH"] > 60)
+						advice[++na] = sprintf("%.1f%% of writes waited for room on the card: spilling sooner would leave more (VROOM_HIGH=%d in /etc/vroom/%s.conf; it is %d)", v["WAITS"] * 100 / f[2], v["SPILL_HIGH"] - 10, name, v["SPILL_HIGH"])
+					else if (v["SPILL_BYTES"] == 0)
+						advice[++na] = sprintf("%.1f%% of writes waited for room on the card: it is being filled faster than it can be tidied, which a spill (--spill) would relieve", v["WAITS"] * 100 / f[2])
+				}
+				if (v["EVICTED_BYTES"] > v["VRAM_BYTES"] && v["RETURNED_BYTES"] > v["EVICTED_BYTES"] / 2 && v["SPILL_LOW"] > 30)
+					advice[++na] = sprintf("%s has gone to disk and %s of it has been brought back: the two marks may be too close (VROOM_LOW=%d in /etc/vroom/%s.conf; it is %d)", size(v["EVICTED_BYTES"]), size(v["RETURNED_BYTES"]), v["SPILL_LOW"] - 20, name, v["SPILL_LOW"])
+				if (v["READAHEAD"] > 0 && v["READAHEAD_LOADS"] > 1000 && v["READAHEAD_AGAIN"] > v["READAHEAD_LOADS"] / 2 && v["SPILL_SINGLE_NS"] > 0 && v["READAHEAD_WHOLE_NS"] > 16 * v["SPILL_SINGLE_NS"])
+					advice[++na] = sprintf("%d%% of whole segments read from disk had been read whole before, and one costs %d single reads here: turning reading ahead off may be quicker (vroomctl tune %s)", v["READAHEAD_AGAIN"] * 100 / v["READAHEAD_LOADS"], v["READAHEAD_WHOLE_NS"] / v["SPILL_SINGLE_NS"], name)
+				if (stale != "")
+					advice[++na] = sprintf("its settings were chosen by measuring with %s: measure again with vroomctl tune %s", stale, name)
+			}
+			for (i = 1; i <= na; i++)
+				printf "  %-12s %s\n", (i == 1 ? "advice" : ""), advice[i]
 			if (!("req_read" in perf)) exit
 			printf "\n  %-15s %43s   %38s   %38s\n", "", "---------------- since start --------------", \
 				"------------- last 60 s --------------", "------------- last 5 min -------------"

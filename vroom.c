@@ -2431,6 +2431,7 @@ static void *stat_thread(void *arg)
 	for (unsigned tick = 0;; tick++, sleep(TICK)) {
 		pthread_mutex_lock(&cs.lock);
 		uint64_t pages = cs.pages, bytes = cs.bytes - cs.sbytes, refused = cs.refused, sbytes = cs.sbytes;
+		uint64_t evicted = cs.evicted, returned = cs.returned;
 		uint64_t spared = cs.spared, freshb = cs.freshb, deferred = cs.deferred, squeezed = cs.squeezed;
 		uint64_t inlined = cs.inlined;
 		uint64_t recs = cs.recs, waits = cs.waits, reread = cs.reread, mended = cs.mended, lost = cs.lost;
@@ -2468,6 +2469,9 @@ static void *stat_thread(void *arg)
 				(unsigned long long)spill_size, (unsigned long long)recs,
 				(unsigned long long)waits, (unsigned long long)spared, (unsigned long long)freshb,
 				(unsigned long long)deferred, (unsigned long long)squeezed, (unsigned long long)inlined);
+		if (spill_fd >= 0)
+			fprintf(f, "SPILL_HIGH=%d\nSPILL_LOW=%d\nEVICTED_BYTES=%llu\nRETURNED_BYTES=%llu\n", high_pct, low_pct,
+				(unsigned long long)evicted, (unsigned long long)returned);
 		if (spill_fd >= 0)
 			fprintf(f, "READAHEAD=%llu\nREADAHEAD_LOADS=%llu\nREADAHEAD_AGAIN=%llu\nREADAHEAD_HITS=%llu\n"
 				   "SPILL_SINGLE_READS=%llu\nREADAHEAD_WHOLE_NS=%llu\nSPILL_SINGLE_NS=%llu\n",
@@ -4412,6 +4416,12 @@ int main(int argc, char **argv)
 		block_stop_signals();
 	no_batch = getenv("VROOM_NO_BATCH") != NULL;
 	defer = getenv("VROOM_NO_DEFER") == NULL;
+	if (getenv("VROOM_HIGH") && *getenv("VROOM_HIGH"))
+		high_pct = atoi(getenv("VROOM_HIGH"));
+	if (getenv("VROOM_LOW") && *getenv("VROOM_LOW"))
+		low_pct = atoi(getenv("VROOM_LOW"));
+	if (low_pct < 1 || high_pct > 95 || low_pct + 5 > high_pct)
+		die("VROOM_LOW and VROOM_HIGH are percentages of the VRAM, at least 5 apart, at most 95");
 	if (getenv("VROOM_SQUEEZE_PCT") && *getenv("VROOM_SQUEEZE_PCT"))
 		squeeze_pct = atoi(getenv("VROOM_SQUEEZE_PCT"));
 	if (getenv("VROOM_ENCRYPT") && atoi(getenv("VROOM_ENCRYPT")))
