@@ -22,7 +22,7 @@ was chosen and why, and overrule it.
 | Setting | Today | Depends on | How it would be found |
 |---|---|---|---|
 | Read-ahead from the spill file | adaptive since 0.6.0; `VROOM_NO_READAHEAD` | disk: time of a 1 MiB read against a 4K read; number of readers | measured while running (done); a slow disk could have it off from the start |
-| Compressor and level | zstd level 1; `--algo lz4`, `--zlevel` | CPU speed against the card's copy speed; how well the data compresses | timed on sample data at setup |
+| Compressor and level | zstd level 1; `--algo lz4`, `--zlevel` | CPU speed against the card's copy speed; how well the data compresses | not tuned: settled by the survey below |
 | Compress on arrival or afterwards | afterwards without a spill, on arrival with one | CPU to spare; whether there is a spill | follows from the two above |
 | Queues / threads | 1 queue (ublk), 4 connections (NBD); `--threads` | whether the driver serialises copies on this card and driver version | timed at setup |
 | Spill water marks | 90% and 70%; `--high`, `--low` | how bursty writes are; how fast the disk takes them | observed while running |
@@ -136,3 +136,31 @@ The water marks are the likely first.
    self-test's data already is. A survey of real swap on the two test
    machines can refine it later.
 4. **Out of date** is handled by the flag chosen at create time (1).
+
+## Survey of real pages (2026-12-05)
+
+Decision 3 said a survey could refine the sample. It was done on the host
+of six VMs, with `vroom --probe --probe-sample` and `bench/memsample.py`.
+Figures are for pages that are neither zeros nor copies:
+
+| Pages | zeros | copies | zstd level 1 | LZ4 |
+|---|---|---|---|---|
+| four VMs, in RAM (200,000) | 11.7% | 6.7% | 2.84x, 8.8 us | 2.14x, 3.9 us |
+| a VM running tests, in RAM (40,000) | 5.0% | 3.2% | 2.66x, 8.6 us | 2.06x, 3.8 us |
+| the same VM, swapped out by the kernel (40,000) | 0.5% | 3.3% | 2.26x, 8.2 us | 1.82x, 3.7 us |
+
+What follows from it:
+
+- **The compressor comes off the list of things to tune.** LZ4 is twice as
+  quick on real pages, not six times, and stores a quarter more. zstd level
+  1 stays; level 3 gains 2% for 11% more time.
+- **What the kernel swaps out compresses worse than what is in RAM**, and
+  has almost no pages of zeros (the kernel does not write those to swap).
+  2.26x, or 2.35x counting copies, agrees with the 2.2x to 2.5x seen in
+  five days of real use. One page in six does not compress at all.
+- **The made-up sample is not representative** (LZ4 beats zstd on it). It is
+  still used to time the card and for nothing that depends on ratio. A
+  default `--ratio` of 2.2 with a spill is about right; 1.5 without one is
+  cautious, which is what it should be.
+- One VM, one workload, one run. The per-VM spread in RAM was 2.34x to
+  3.31x.
