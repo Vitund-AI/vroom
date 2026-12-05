@@ -135,12 +135,12 @@ tune_device() {
 	done <<< "$out"
 	[ -n "${m[ZSTD1_PAGE_US]:-}" ] || die "could not measure: $(echo "$out" | tail -1)"
 
-	# The compressor is measured and not chosen. On a slow processor (zstd 17 us
-	# a page, LZ4 under 4) four programs swapping were a tenth quicker with LZ4
-	# and the daemon used a fifth less processor time, for pages that came out
-	# larger: too little, on one machine, to make a rule of.
-	echo "compressor: $(untuned "$conf" | sed -n 's/^VROOM_ALGO=//p' | grep . || echo zstd), not chosen by measuring yet" \
-		"(zstd takes ${m[ZSTD1_PAGE_US]} us a page here${m[LZ4_PAGE_US]:+, LZ4 ${m[LZ4_PAGE_US]}}; the card takes ${m[CARD_4K_WRITE_US]} us to store one)"
+	# The compressor is timed and not chosen: zstd stays unless a person says
+	# otherwise. On pages a kernel had really swapped out LZ4 took half the time
+	# and stored a quarter more (1.82x against 2.26x), and four programs swapping
+	# on a slow processor were only a tenth quicker with it.
+	echo "compressor: $(untuned "$conf" | sed -n 's/^VROOM_ALGO=//p' | grep . || echo zstd), which measuring does not change" \
+		"(zstd takes ${m[ZSTD1_PAGE_US]} us a page here${m[LZ4_PAGE_US]:+, LZ4 ${m[LZ4_PAGE_US]}}, on made-up pages; the card takes ${m[CARD_4K_WRITE_US]} us to store one)"
 
 	# Reading ahead from the spill. A whole segment costs this many single
 	# reads; where that is many, several readers at once are better off

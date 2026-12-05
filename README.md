@@ -252,9 +252,13 @@ those lines by hand is kept and never replaced.
 So far one thing is chosen: reading ahead from the spill is turned off
 where the disk takes more than 16 times as long to read 1 MiB as to read
 one page (a SATA SSD measured 24 to 1, an NVMe SSD 8 to 1). The
-compressors are timed and reported but not chosen between: on the slower
-of two machines LZ4 made four programs swapping about a tenth quicker,
-which is too little to make a rule of. `--algo lz4` and `--no-readahead`
+compressors are timed and reported, and zstd stays: on 40,000 pages that a
+kernel had really swapped out of a busy VM, LZ4 took half the time (3.7 us
+a page against 8.2) and stored a quarter more (1.82x against 2.26x; one
+page in six did not compress at all), and four programs swapping on a slow
+processor were only a tenth quicker with it. `vroom --probe --probe-sample
+FILE` does the same count for pages of your own, and `bench/memsample.py`
+picks some out of a running program. `--algo lz4` and `--no-readahead`
 set either by hand.
 
 `vroomctl selftest --compress 1.5` on an RTX 4090, with test data that
