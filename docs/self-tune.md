@@ -1,6 +1,6 @@
 # Self-tuning: a design note
 
-Status: direction agreed 2026-12-05; step 1 being built.
+Status: direction agreed 2026-12-05; steps 1 and 2 built (pull request 4). Step 2 does not yet count pages compressed and soon discarded.
 
 ## The problem
 
