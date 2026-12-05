@@ -4136,36 +4136,98 @@ static void probe_card(void)
 	free(ns), free(buf);
 }
 
-/* One compressor over the sample: how long a page takes each way and what it comes down to. */
-static void probe_algo(const char *name, int level, const char *key, const char *sample)
+/*
+ * One compressor over the sample: how long a page takes each way, what the
+ * pages come down to, how many are kept as they are, and how the sizes fall.
+ */
+static void probe_algo(const char *name, int level, const char *key, const char *sample, size_t n)
 {
 	char *out = malloc(BLK * 2), *back = malloc(BLK);
 	void *cc, *dc;
-	uint64_t stored = 0, t;
+	uint64_t stored = 0, raw = 0, t, hist[8] = { 0 };
 	double c_us, d_us;
-	size_t *len = malloc(PROBE_PAGES * sizeof *len);
-	char *packed = malloc((size_t)PROBE_PAGES * BLK);
+	uint16_t *len = malloc(n * sizeof *len);
+	char *packed = malloc(n * BLK);
 
+	if (!out || !back || !len || !packed)
+		die("probe: out of memory");
 	algo = name;
 	algo_init();
 	cc = z.CreateCCtx(), dc = z.CreateDCtx();
 	t = now_ns();
-	for (int i = 0; i < PROBE_PAGES; i++) {
-		size_t c = z.Compress(cc, out, BLK, sample + (size_t)i * BLK, BLK, level);
-		if (z.IsError(c) || !c || c >= BLK)
-			c = BLK, memcpy(out, sample + (size_t)i * BLK, BLK); /* kept as it is */
-		memcpy(packed + (size_t)i * BLK, out, c);
-		len[i] = c, stored += c;
+	for (size_t i = 0; i < n; i++) {
+		size_t c = z.Compress(cc, out, RAW_ABOVE, sample + i * BLK, BLK, level);
+		if (z.IsError(c) || !c || c > RAW_ABOVE)
+			c = BLK, raw++; /* kept as it is */
+		else
+			memcpy(packed + i * BLK, out, c);
+		len[i] = c, stored += c, hist[(c - 1) / 512]++;
 	}
-	c_us = (now_ns() - t) / 1000.0 / PROBE_PAGES;
+	c_us = (now_ns() - t) / 1000.0 / n;
 	t = now_ns();
-	for (int i = 0; i < PROBE_PAGES; i++)
-		if (len[i] < BLK && z.Decompress(dc, back, BLK, packed + (size_t)i * BLK, len[i]) != BLK)
+	for (size_t i = 0; i < n; i++)
+		if (len[i] < BLK && z.Decompress(dc, back, BLK, packed + i * BLK, len[i]) != BLK)
 			die("probe: %s did not give a page back", name);
-	d_us = (now_ns() - t) / 1000.0 / PROBE_PAGES;
-	printf("%s_PAGE_US=%.1f\n%s_UNPACK_US=%.1f\n%s_RATIO=%.2f\n", key, c_us, key, d_us, key,
-	       (double)PROBE_PAGES * BLK / stored);
+	d_us = (now_ns() - t) / 1000.0 / n;
+	printf("%s_PAGE_US=%.1f\n%s_UNPACK_US=%.1f\n%s_RATIO=%.2f\n%s_RAW_PCT=%.1f\n%s_SIZES_PCT=", key, c_us, key, d_us,
+	       key, (double)n * BLK / stored, key, raw * 100.0 / n, key);
+	for (int k = 0; k < 8; k++) /* shares coming to 512 bytes or less, to 1024, and so on */
+		printf("%.1f%s", hist[k] * 100.0 / n, k < 7 ? "," : "\n");
 	free(out), free(back), free(len), free(packed);
+}
+
+/*
+ * Pages from somewhere real in place of the made-up ones: a file, or - for
+ * what is piped in. Pages of zeros and copies of a page already seen are
+ * counted and set aside, as the store would; the compressors get the rest.
+ */
+static char *probe_sample(const char *path, size_t *n)
+{
+	int fd = strcmp(path, "-") ? open(path, O_RDONLY | O_CLOEXEC) : 0;
+	size_t cap = 0, len = 0, pages, zero = 0, dup = 0, keep = 0;
+	static const char zeros[BLK];
+	char *buf = NULL;
+	uint64_t *seen;
+	ssize_t r;
+
+	if (fd < 0)
+		die("probe: cannot read %s: %s", path, strerror(errno));
+	do {
+		if (len + MiB > cap && !(buf = realloc(buf, cap = cap ? cap * 2 : 64 * MiB)))
+			die("probe: out of memory");
+	} while ((r = read(fd, buf + len, MiB)) > 0 && (len += r));
+	pages = len / BLK;
+	if (pages < 1024)
+		die("probe: %s holds fewer than 1024 pages", path);
+	if (!(seen = calloc(pages * 2, sizeof *seen)))
+		die("probe: out of memory");
+	for (size_t i = 0; i < pages; i++) {
+		const char *p = buf + i * BLK;
+		uint64_t h = 0xCBF29CE484222325ULL, w, at;
+
+		if (!memcmp(p, zeros, BLK)) {
+			zero++;
+			continue;
+		}
+		for (size_t k = 0; k < BLK; k += 8)
+			memcpy(&w, p + k, 8), h = (h ^ w) * 0x100000001B3ULL, h ^= h >> 29;
+		h |= 1;
+		for (at = h % (pages * 2); seen[at] && seen[at] != h; at = (at + 1) % (pages * 2))
+			;
+		if (seen[at]) {
+			dup++;
+			continue;
+		}
+		seen[at] = h;
+		memmove(buf + keep++ * BLK, p, BLK);
+	}
+	printf("SAMPLE_PAGES=%zu\nSAMPLE_ZERO_PCT=%.1f\nSAMPLE_COPY_PCT=%.1f\n", pages, zero * 100.0 / pages,
+	       dup * 100.0 / pages);
+	free(seen);
+	if (!keep)
+		die("probe: nothing in %s but zeros", path);
+	*n = keep;
+	return buf;
 }
 
 static void probe_disk(const char *path)
@@ -4224,19 +4286,24 @@ reads:
 	close(fd), free(ns), free(buf);
 }
 
-static void probe(const char *disk)
+static void probe(const char *disk, const char *from)
 {
-	char *sample = malloc((size_t)PROBE_PAGES * BLK);
+	size_t n = PROBE_PAGES;
+	char *sample;
 
-	if (!sample)
-		die("probe: out of memory");
-	for (int i = 0; i < PROBE_PAGES; i++) /* the self-test's pages: about 2.4x, one in eight a copy */
-		pattern(sample + (size_t)i * BLK, i, 0);
-	probe_card();
-	probe_algo("zstd", 1, "ZSTD1", sample);
-	probe_algo("zstd", 3, "ZSTD3", sample);
+	if (from) {
+		sample = probe_sample(from, &n);
+	} else {
+		if (!(sample = malloc(n * BLK)))
+			die("probe: out of memory");
+		for (size_t i = 0; i < n; i++) /* the self-test's pages: about 2.4x, one in eight a copy */
+			pattern(sample + i * BLK, i, 0);
+		probe_card();
+	}
+	probe_algo("zstd", 1, "ZSTD1", sample, n);
+	probe_algo("zstd", 3, "ZSTD3", sample, n);
 	if (dlopen("liblz4.so.1", RTLD_NOW))
-		probe_algo("lz4", 1, "LZ4", sample);
+		probe_algo("lz4", 1, "LZ4", sample, n);
 	if (disk)
 		probe_disk(disk);
 	free(sample);
@@ -4246,7 +4313,7 @@ int main(int argc, char **argv)
 {
 	uint64_t size_mib = 0;
 	int gpu = 0, threads = 0, test = 0, do_bench = 0, do_probe = 0, ublk;
-	const char *probe_path = NULL;
+	const char *probe_path = NULL, *probe_from = NULL;
 
 	for (int i = 1; i < argc; i++) {
 		char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -4256,6 +4323,8 @@ int main(int argc, char **argv)
 			test = do_probe = 1;
 		else if (!strcmp(argv[i], "--probe-disk") && v)
 			probe_path = v, i++;
+		else if (!strcmp(argv[i], "--probe-sample") && v)
+			probe_from = v, i++;
 		else if ((!strcmp(argv[i], "--dev") || !strcmp(argv[i], "--nbd")) && v)
 			dev_path = v, i++;
 		else if (!strcmp(argv[i], "--bench") && v)
@@ -4307,7 +4376,7 @@ int main(int argc, char **argv)
 	if (threads < 1 || threads > MAX_THREADS)
 		die("--threads must be 1..%d", MAX_THREADS);
 	if (test && !size_mib)
-		size_mib = do_probe ? 256 : 1024;
+		size_mib = do_probe ? (probe_from ? 16 : 256) : 1024;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	/*
@@ -4361,7 +4430,7 @@ int main(int argc, char **argv)
 		counting = 1;
 	}
 	if (do_probe)
-		probe(probe_path);
+		probe(probe_path, probe_from);
 	else if (test && cratio)
 		selftest_compress(threads);
 	else if (test)
