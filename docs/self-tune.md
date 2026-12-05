@@ -1,6 +1,6 @@
 # Self-tuning: a design note
 
-Status: proposal, nothing built. Written 2026-12-05.
+Status: direction agreed 2026-12-05; step 1 being built.
 
 ## The problem
 
@@ -119,14 +119,20 @@ The water marks are the likely first.
 - Timings on a busy machine mislead. The probe should repeat each
   measurement and say when they disagree.
 
-## Open questions
+## Decided (owner, 2026-12-05)
 
-1. Should `vroomctl add` tune by default, or only when asked? By default
-   makes a plain `add` take longer (how long is acceptable?) and makes two
-   machines behave differently with the same command.
-2. Is advice in `stats` (step 2) wanted, or should the daemon simply
-   adjust?
-3. Sample data: is synthetic good enough for choosing a compressor, or is
-   reading a sample of real swap worth the care it needs?
-4. Should a tune be redone by itself when the driver version or the spill
-   disk changes, or only reported as out of date by `vroomctl list`?
+1. **Opt-in.** A plain `vroomctl add` does not tune. Two flags at create
+   time:
+   - `--tune-once`: measure and choose when the device is added, and never
+     again unless `vroomctl tune NAME` is run by hand;
+   - `--auto-tune`: the same, and measured again by itself at the next
+     start after the NVIDIA driver version or the spill disk has changed.
+   `vroomctl tune NAME` does it for a device that already exists.
+2. **Advice in `vroomctl stats` is wanted** (step 2), ahead of anything
+   that adjusts itself.
+3. **Synthetic sample data** for choosing a compressor, shaped on what has
+   been observed: real swap from a host running several VMs compressed 2.2x
+   to 2.5x with one page in eight a copy of another, which is what the
+   self-test's data already is. A survey of real swap on the two test
+   machines can refine it later.
+4. **Out of date** is handled by the flag chosen at create time (1).
