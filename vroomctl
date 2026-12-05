@@ -7,6 +7,7 @@
 #   vroomctl list                   devices, state and usage
 #   vroomctl bench NAME             read-only 4K latency test of a live device
 #   vroomctl stats [NAME]           I/O totals, and compression and repeat counts if on
+#   vroomctl tune NAME [--dry-run]  measure this machine and choose the device's settings
 #   vroomctl selftest [--size MiB]  integrity + speed test, no root needed
 # add options:
 #   --size MiB      device size (default: all free VRAM less 256 MiB)
@@ -24,6 +25,10 @@
 #   --encrypt       encrypt and check a device that is not compressed (a compressed one
 #                   always is): a flipped bit is put right, worse is an error
 #   --cipher aes|chacha20   what it is encrypted with (aes)
+#   --algo zstd|lz4 what it is compressed with (zstd)
+#   --no-readahead  read pages back from a spill one at a time, never a segment at once
+#   --tune-once     choose settings by measuring this machine, now and never again by itself
+#   --auto-tune     the same, and again at a start after the driver or spill disk changed
 #   --boot          also start at every boot
 # Contents never survive a stop or reboot. Definitions live in /etc/vroom/NAME.conf.
 set -euo pipefail
@@ -60,7 +65,7 @@ load() {
 	[[ $name =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "bad name '$name' (use a-z, 0-9, - and _)"
 	[ -r "$CONF_DIR/$name.conf" ] || die "no such device: $name (see 'vroomctl list')"
 	VROOM_SIZE_MIB=0 VROOM_MODE=swap VROOM_PRIO=100 VROOM_MOUNT='' VROOM_MOUNT_MODE=1777
-	VROOM_COMPRESS=0 VROOM_SPILL='' VROOM_SPILL_MIB=0
+	VROOM_COMPRESS=0 VROOM_SPILL='' VROOM_SPILL_MIB=0 VROOM_GPU=0 VROOM_TUNE='' VROOM_TUNED_DRIVER='' VROOM_TUNED_DISK=''
 	# shellcheck disable=SC1090
 	. "$CONF_DIR/$name.conf"
 	DEV=$VROOM_DEV
@@ -92,6 +97,86 @@ spill_disk_ok() {
 	sig=$(blkid -p -o value -s TYPE "$1" 2>/dev/null || true)
 	[ -z "$sig" ] || die "--spill $1 has a $sig filesystem on it; if that is to go: wipefs -a $1"
 }
+# What vroomctl tune chose sits between two marker lines in the definition.
+# A setting found outside them was put there by a person, and is theirs.
+TUNE_BEGIN='# --- chosen by vroomctl tune; a line set above this one is kept as it is'
+TUNE_END='# --- end of what vroomctl tune chose'
+untuned() { sed "/^$TUNE_BEGIN\$/,/^$TUNE_END\$/d" "$1"; }
+by_hand() { untuned "$1" | grep -qs "^$2="; }
+
+# The driver the kernel has loaded, and the disk a spill goes to: what a tuning depends on.
+nv_version() {
+	awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9.]+$/) { print $i; exit } }' \
+		"${VROOM_NV_PROC:-/proc/driver/nvidia/version}" 2>/dev/null || true
+}
+spill_disk() {
+	[ -n "$1" ] || return 0
+	if [ -b "$1" ]; then echo "$1"; else findmnt -no SOURCE -T "$(dirname "$1")" 2>/dev/null || true; fi
+}
+
+# tune_device NAME once|auto [--dry-run]: measure, choose, and write the choice
+# into the definition. The device need not be running, and a running one is not
+# touched: what was chosen holds from its next start.
+tune_device() {
+	local how=$2 dry=${3:-} conf=$CONF_DIR/$1.conf out k v disk='' probe=() chosen=()
+	local -A m=()
+	load "$1"
+	[ "$VROOM_COMPRESS" != 0 ] || die "$1 is not compressed: there is nothing to choose"
+	if [ -b "$VROOM_SPILL" ]; then
+		disk=$VROOM_SPILL
+	elif [ -n "$VROOM_SPILL" ]; then
+		disk=$(dirname "$VROOM_SPILL")/.vroom-probe.$$
+	fi
+	[ -n "$disk" ] && probe=(--probe-disk "$disk")
+	out=$("$here/vroom" --probe --gpu "${VROOM_GPU:-0}" "${probe[@]}" 2>&1) ||
+		die "could not measure: $(echo "$out" | tail -1)"
+	while IFS='=' read -r k v; do
+		[[ $k =~ ^[A-Z0-9_]+$ ]] && m[$k]=$v
+	done <<< "$out"
+	[ -n "${m[ZSTD1_PAGE_US]:-}" ] || die "could not measure: $(echo "$out" | tail -1)"
+
+	# The compressor is measured and not chosen. On a slow processor (zstd 17 us
+	# a page, LZ4 under 4) four programs swapping were a tenth quicker with LZ4
+	# and the daemon used a fifth less processor time, for pages that came out
+	# larger: too little, on one machine, to make a rule of.
+	echo "compressor: $(untuned "$conf" | sed -n 's/^VROOM_ALGO=//p' | grep . || echo zstd), not chosen by measuring yet" \
+		"(zstd takes ${m[ZSTD1_PAGE_US]} us a page here${m[LZ4_PAGE_US]:+, LZ4 ${m[LZ4_PAGE_US]}}; the card takes ${m[CARD_4K_WRITE_US]} us to store one)"
+
+	# Reading ahead from the spill. A whole segment costs this many single
+	# reads; where that is many, several readers at once are better off
+	# without, and one reading back alone is worse off.
+	if [ -n "${m[DISK_1M_READ_US]:-}" ]; then
+		v=$(awk -v w="${m[DISK_1M_READ_US]}" -v s="${m[DISK_4K_READ_US]}" 'BEGIN { printf "%.0f", w / s }')
+		if by_hand "$conf" VROOM_NO_READAHEAD; then
+			echo "reading ahead: set by hand and kept"
+		elif [ "$v" -gt 16 ]; then
+			chosen+=("# the spill disk reads 1 MiB in ${m[DISK_1M_READ_US]} us and one page in ${m[DISK_4K_READ_US]}: $v to 1" "VROOM_NO_READAHEAD=1")
+			echo "reading ahead: off (the spill disk reads 1 MiB in ${m[DISK_1M_READ_US]} us and one page in ${m[DISK_4K_READ_US]}: $v to 1)"
+		else
+			chosen+=("# the spill disk reads 1 MiB in ${m[DISK_1M_READ_US]} us and one page in ${m[DISK_4K_READ_US]}: $v to 1" "VROOM_NO_READAHEAD=0")
+			echo "reading ahead: on (the spill disk reads 1 MiB in ${m[DISK_1M_READ_US]} us and one page in ${m[DISK_4K_READ_US]}: $v to 1)"
+		fi
+	fi
+	if [ -n "$dry" ]; then
+		echo "nothing was changed (--dry-run)"
+		return 0
+	fi
+	untuned "$conf" > "$conf.new"
+	{
+		echo "$TUNE_BEGIN"
+		echo "# measured $(date +%F)"
+		[ ${#chosen[@]} -gt 0 ] && printf '%s\n' "${chosen[@]}"
+		echo "VROOM_TUNE=$how"
+		echo "VROOM_TUNED_DRIVER=$(nv_version)"
+		echo "VROOM_TUNED_DISK=$(spill_disk "$VROOM_SPILL")"
+		echo "$TUNE_END"
+	} >> "$conf.new"
+	mv "$conf.new" "$conf"
+	if systemctl -q is-active "vroom@$1.service"; then
+		echo "$1 is running and has not been touched: this holds from its next start"
+	fi
+}
+
 claimed() { grep -qsx "VROOM_DEV=$1" "$CONF_DIR"/*.conf; }
 
 pick_dev() {
@@ -143,7 +228,7 @@ add)
 	exec 9< "$CONF_DIR"
 	flock 9 # two adds at once must not pick the same device
 	size=0 mode=swap prio=100 mnt='' mntmode=1777 backend='' gpu=0 boot=0
-	compress=0 ratio='' spill='' spillsize=0 ciph=aes encrypt=0 threads=0
+	compress=0 ratio='' spill='' spillsize=0 ciph=aes encrypt=0 threads=0 algo='' nora=0 tune=''
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--size) size=${2:?}; shift ;;
@@ -162,6 +247,10 @@ add)
 		--spill-size) spillsize=${2:?}; shift ;;
 		--encrypt) encrypt=1 ;;
 		--cipher) encrypt=1; ciph=${2:?}; shift ;;
+		--algo) compress=1; algo=${2:?}; shift ;;
+		--no-readahead) nora=1 ;;
+		--tune-once) tune=once ;;
+		--auto-tune) tune=auto ;;
 		*) die "unknown option: $1" ;;
 		esac
 		shift
@@ -199,8 +288,12 @@ add)
 				die "--spill $spill already exists; give a directory, or a file that does not exist yet"
 			fi
 		fi
+		[ -z "$algo" ] || [ "$algo" = zstd ] || [ "$algo" = lz4 ] || die "--algo is zstd or lz4"
+		[ "$nora" = 0 ] || [ -n "$spill" ] || die "--no-readahead is for a device with --spill"
 	else
 		ratio=0
+		[ -z "$tune" ] || die "--tune-once and --auto-tune are for a device with --compress: a plain one has nothing to choose"
+		[ "$nora" = 0 ] || die "--no-readahead is for a device with --spill"
 	fi
 	if [ -z "$backend" ]; then
 		if modinfo ublk_drv >/dev/null 2>&1; then backend=ublk; else backend=nbd; fi
@@ -220,7 +313,13 @@ add)
 		[ "$compress$encrypt" != 00 ] && echo "VROOM_CIPHER=$ciph"
 		[ "$mode" = swap ] && echo "VROOM_PRIO=$prio"
 		[ "$mode" = mount ] && printf 'VROOM_MOUNT=%s\nVROOM_MOUNT_MODE=%s\n' "$mnt" "$mntmode"
+		[ -n "$algo" ] && echo "VROOM_ALGO=$algo"
+		[ "$nora" = 1 ] && echo "VROOM_NO_READAHEAD=1"
 	} > "$conf"
+	if [ -n "$tune" ] && ! (tune_device "$name" "$tune"); then
+		rm -f "$conf" "$conf.new"
+		die "nothing was added"
+	fi
 	if ! systemctl start "vroom@$name.service"; then
 		journalctl -u "vroom@$name.service" -n 8 --no-pager -o cat >&2 || true
 		systemctl reset-failed "vroom@$name.service" 2>/dev/null || true
@@ -251,6 +350,14 @@ start)
 	load "${1:?usage: vroomctl start NAME}"
 	no_start
 	systemctl start "$unit"
+	;;
+tune)
+	need_root
+	name=${1:?usage: vroomctl tune NAME [--dry-run]}
+	[ -z "${2:-}" ] || [ "$2" = --dry-run ] || die "usage: vroomctl tune NAME [--dry-run]"
+	load "$name"
+	no_start
+	tune_device "$name" "${VROOM_TUNE:-once}" "${2:-}"
 	;;
 list | status)
 	printf '%-12s %-9s %-13s %9s  %s\n' NAME STATE DEVICE SIZE USE
@@ -499,6 +606,11 @@ _prepare) # ExecStartPre: load the kernel side of the chosen backend
 	esac
 	rm -f "/run/vroom/$kname.pid"
 	if [ -b "$VROOM_SPILL" ]; then spill_disk_ok "$VROOM_SPILL"; fi
+	# --auto-tune: measure again if what was measured has changed. Never a reason not to start.
+	if [ "${VROOM_TUNE:-}" = auto ] && { [ "${VROOM_TUNED_DRIVER:-}" != "$(nv_version)" ] ||
+		[ "${VROOM_TUNED_DISK:-}" != "$(spill_disk "$VROOM_SPILL")" ]; }; then
+		(tune_device "$1" auto) || echo "vroomctl: $1 keeps the settings it had" >&2
+	fi
 	;;
 _attach) # ExecStartPost: the daemon is starting; wait for the device, then put it to use
 	load "$1"
@@ -535,7 +647,7 @@ _detach) # ExecStop: must succeed before the daemon is asked to exit
 	detach
 	;;
 *)
-	sed -n '2,26p' "$0" >&2
+	sed -n '2,31p' "$0" >&2
 	exit 1
 	;;
 esac

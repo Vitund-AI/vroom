@@ -655,9 +655,11 @@ static size_t lz_decomp(void *x, void *dst, size_t cap, const void *src, size_t 
 	return r < 0 ? 0 : r;
 }
 
-static void cs_init(void)
+/* Load the compressor that --algo names. */
+static void algo_init(void)
 {
-	void *lib, *p;
+	void *lib;
+
 	if (!strcmp(algo, "lz4")) {
 		if (!(lib = dlopen("liblz4.so.1", RTLD_NOW)))
 			die("--algo lz4 needs liblz4.so.1: %s", dlerror());
@@ -674,10 +676,17 @@ static void cs_init(void)
 		z.IsError = sym(lib, "ZSTD_isError");
 	} else
 		die("--algo is zstd or lz4");
+}
+
+static void cs_init(void)
+{
+	void *p;
+
+	algo_init();
 	crypt_init();
 	/* Nobody outside should be able to make two pages hash alike on purpose. */
 	if (getrandom(&hash_secret, sizeof hash_secret, 0) != sizeof hash_secret)
-		hash_secret = (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ULL ^ (uintptr_t)&lib;
+		hash_secret = (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ULL ^ (uintptr_t)&p;
 
 	cs.nseg = phys_size / SEG;
 	/*
@@ -780,7 +789,7 @@ static void cs_init(void)
 	cs.lastoff = calloc(all, sizeof *cs.lastoff);
 	cs.ra_seq = calloc(all, sizeof *cs.ra_seq);
 	cs.ra_yield = 128 * 16; /* until there is something to go by, as it always was */
-	cs.nheld = getenv("VROOM_NO_READAHEAD") ? 0 : 16;
+	cs.nheld = getenv("VROOM_NO_READAHEAD") && atoi(getenv("VROOM_NO_READAHEAD")) ? 0 : 16;
 	for (int i = 0; spill_path && i < cs.nheld; i++)
 		if (posix_memalign(&p, BLK, SEG))
 			die("out of memory for the spill read-ahead");
@@ -4072,15 +4081,181 @@ static void selftest_compress(int threads)
 	printf("selftest passed\n");
 }
 
+
+/*
+ * ---- probe: what this machine is like, for vroomctl tune ----
+ *
+ * Times the card, the compressors and (if given a place to make a file) the
+ * disk a spill would go to, and prints KEY=value lines. Times are medians, in
+ * microseconds. It takes a little VRAM and, for the disk, a file of its own
+ * making that has no name by the time anything is written to it. Given a
+ * whole disk or partition instead it only reads. It writes to nothing that
+ * exists.
+ */
+#define PROBE_PAGES 8192 /* 32 MiB of sample pages */
+
+static int cmp_u64(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+	return x < y ? -1 : x > y;
+}
+
+static double median_us(uint64_t *ns, int n)
+{
+	qsort(ns, n, sizeof *ns, cmp_u64);
+	return ns[n / 2] / 1000.0;
+}
+
+static void probe_card(void)
+{
+	enum { N4 = 4000, N1 = 200 };
+	uint64_t *ns = malloc(N4 * sizeof *ns), x = 88172645463325252ULL;
+	char *buf;
+
+	if (posix_memalign((void **)&buf, BLK, MiB) || !ns)
+		die("probe: out of memory");
+	memset(buf, 0x5a, MiB);
+	for (int wr = 1; wr >= 0; wr--) {
+		for (int i = 0; i < N4; i++) {
+			x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+			uint64_t t = now_ns();
+			if (vram_rw(wr, x % (phys_size / BLK) * BLK, buf, BLK))
+				die("probe: the card gave an error");
+			ns[i] = now_ns() - t;
+		}
+		printf("CARD_4K_%s_US=%.1f\n", wr ? "WRITE" : "READ", median_us(ns, N4));
+		for (int i = 0; i < N1; i++) {
+			x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+			uint64_t t = now_ns();
+			if (vram_rw(wr, x % (phys_size / MiB - 1) * MiB, buf, MiB))
+				die("probe: the card gave an error");
+			ns[i] = now_ns() - t;
+		}
+		printf("CARD_1M_%s_US=%.1f\n", wr ? "WRITE" : "READ", median_us(ns, N1));
+	}
+	free(ns), free(buf);
+}
+
+/* One compressor over the sample: how long a page takes each way and what it comes down to. */
+static void probe_algo(const char *name, int level, const char *key, const char *sample)
+{
+	char *out = malloc(BLK * 2), *back = malloc(BLK);
+	void *cc, *dc;
+	uint64_t stored = 0, t;
+	double c_us, d_us;
+	size_t *len = malloc(PROBE_PAGES * sizeof *len);
+	char *packed = malloc((size_t)PROBE_PAGES * BLK);
+
+	algo = name;
+	algo_init();
+	cc = z.CreateCCtx(), dc = z.CreateDCtx();
+	t = now_ns();
+	for (int i = 0; i < PROBE_PAGES; i++) {
+		size_t c = z.Compress(cc, out, BLK, sample + (size_t)i * BLK, BLK, level);
+		if (z.IsError(c) || !c || c >= BLK)
+			c = BLK, memcpy(out, sample + (size_t)i * BLK, BLK); /* kept as it is */
+		memcpy(packed + (size_t)i * BLK, out, c);
+		len[i] = c, stored += c;
+	}
+	c_us = (now_ns() - t) / 1000.0 / PROBE_PAGES;
+	t = now_ns();
+	for (int i = 0; i < PROBE_PAGES; i++)
+		if (len[i] < BLK && z.Decompress(dc, back, BLK, packed + (size_t)i * BLK, len[i]) != BLK)
+			die("probe: %s did not give a page back", name);
+	d_us = (now_ns() - t) / 1000.0 / PROBE_PAGES;
+	printf("%s_PAGE_US=%.1f\n%s_UNPACK_US=%.1f\n%s_RATIO=%.2f\n", key, c_us, key, d_us, key,
+	       (double)PROBE_PAGES * BLK / stored);
+	free(out), free(back), free(len), free(packed);
+}
+
+static void probe_disk(const char *path)
+{
+	enum { FILE_MIB = 256, NW = 64, N1 = 64, N4 = 2000 };
+	uint64_t *ns = malloc(N4 * sizeof *ns), x = 88172645463325252ULL;
+	char *buf;
+	struct stat st;
+	int blk = !stat(path, &st) && S_ISBLK(st.st_mode);
+	int fd = blk ? open(path, O_RDONLY | O_CLOEXEC | O_DIRECT)
+		     : open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_DIRECT, 0600);
+
+	if (fd < 0)
+		die("probe: cannot %s %s for direct I/O: %s", blk ? "open" : "make", path, strerror(errno));
+	if (posix_memalign((void **)&buf, BLK, MiB) || !ns)
+		die("probe: out of memory");
+	if (blk) { /* somebody's disk: read it, and no more */
+		uint64_t bytes = 0;
+		if (ioctl(fd, BLKGETSIZE64, &bytes) || bytes < (uint64_t)FILE_MIB * MiB)
+			die("probe: %s is smaller than %d MiB", path, FILE_MIB);
+		goto reads;
+	}
+	unlink(path); /* gone when we are, however that happens */
+	if (posix_fallocate(fd, 0, (off_t)FILE_MIB * MiB))
+		die("probe: no room for %d MiB at %s", FILE_MIB, path);
+	for (size_t i = 0; i < MiB; i += 8) { /* nothing a disk could squeeze or skip */
+		x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+		memcpy(buf + i, &x, 8);
+	}
+	for (int i = 0; i < FILE_MIB; i++) {
+		uint64_t t = now_ns();
+		if (pwrite(fd, buf, MiB, (off_t)i * MiB) != MiB)
+			die("probe: writing %s: %s", path, strerror(errno));
+		if (i < NW)
+			ns[i] = now_ns() - t;
+	}
+	fdatasync(fd);
+	printf("DISK_1M_WRITE_US=%.1f\n", median_us(ns, NW));
+reads:
+	for (int i = 0; i < N1; i++) {
+		x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+		uint64_t t = now_ns();
+		if (pread(fd, buf, MiB, (off_t)(x % FILE_MIB) * MiB) != MiB)
+			die("probe: reading %s: %s", path, strerror(errno));
+		ns[i] = now_ns() - t;
+	}
+	printf("DISK_1M_READ_US=%.1f\n", median_us(ns, N1));
+	for (int i = 0; i < N4; i++) {
+		x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+		uint64_t t = now_ns();
+		if (pread(fd, buf, BLK, (off_t)(x % ((uint64_t)FILE_MIB * MiB / BLK)) * BLK) != BLK)
+			die("probe: reading %s: %s", path, strerror(errno));
+		ns[i] = now_ns() - t;
+	}
+	printf("DISK_4K_READ_US=%.1f\n", median_us(ns, N4));
+	close(fd), free(ns), free(buf);
+}
+
+static void probe(const char *disk)
+{
+	char *sample = malloc((size_t)PROBE_PAGES * BLK);
+
+	if (!sample)
+		die("probe: out of memory");
+	for (int i = 0; i < PROBE_PAGES; i++) /* the self-test's pages: about 2.4x, one in eight a copy */
+		pattern(sample + (size_t)i * BLK, i, 0);
+	probe_card();
+	probe_algo("zstd", 1, "ZSTD1", sample);
+	probe_algo("zstd", 3, "ZSTD3", sample);
+	if (dlopen("liblz4.so.1", RTLD_NOW))
+		probe_algo("lz4", 1, "LZ4", sample);
+	if (disk)
+		probe_disk(disk);
+	free(sample);
+}
+
 int main(int argc, char **argv)
 {
 	uint64_t size_mib = 0;
-	int gpu = 0, threads = 0, test = 0, do_bench = 0, ublk;
+	int gpu = 0, threads = 0, test = 0, do_bench = 0, do_probe = 0, ublk;
+	const char *probe_path = NULL;
 
 	for (int i = 1; i < argc; i++) {
 		char *v = i + 1 < argc ? argv[i + 1] : NULL;
 		if (!strcmp(argv[i], "--selftest"))
 			test = 1;
+		else if (!strcmp(argv[i], "--probe"))
+			test = do_probe = 1;
+		else if (!strcmp(argv[i], "--probe-disk") && v)
+			probe_path = v, i++;
 		else if ((!strcmp(argv[i], "--dev") || !strcmp(argv[i], "--nbd")) && v)
 			dev_path = v, i++;
 		else if (!strcmp(argv[i], "--bench") && v)
@@ -4132,7 +4307,7 @@ int main(int argc, char **argv)
 	if (threads < 1 || threads > MAX_THREADS)
 		die("--threads must be 1..%d", MAX_THREADS);
 	if (test && !size_mib)
-		size_mib = 1024;
+		size_mib = do_probe ? 256 : 1024;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	/*
@@ -4185,7 +4360,9 @@ int main(int argc, char **argv)
 		cn_init();
 		counting = 1;
 	}
-	if (test && cratio)
+	if (do_probe)
+		probe(probe_path);
+	else if (test && cratio)
 		selftest_compress(threads);
 	else if (test)
 		selftest(threads);
@@ -4206,7 +4383,7 @@ int main(int argc, char **argv)
 		for (uint64_t i = 0; !cratio && i < (phys_size + CHUNK - 1) / CHUNK; i++)
 			cu.MemsetD8(chunks[i], 0, phys_size - i * CHUNK < CHUNK ? phys_size - i * CHUNK : CHUNK);
 	}
-	if (test) {
+	if (test && !do_probe) {
 		static const char *what[P_KINDS] = { "requests read", "requests write", "VRAM read", "VRAM write",
 						     "disk read", "disk write" };
 		static const struct perf none;
