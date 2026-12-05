@@ -229,6 +229,34 @@ still (38 s) and halved the longest waits for a single page, at the cost
 of one program reading back alone, which is then less than half as fast.
 `vroomctl stats` shows how many reads of each kind there have been.
 
+### Settings chosen by measuring
+
+What suits one machine does not suit another, so a compressed device can
+have its settings chosen by measuring the machine it is on:
+
+    sudo vroomctl add swap --compress --spill /var/lib/vroom --tune-once
+    sudo vroomctl tune swap --dry-run
+
+`--tune-once` measures when the device is added. `--auto-tune` does the
+same, and measures again at the first start after the NVIDIA driver or the
+disk under the spill has changed. `vroomctl tune NAME` does it for a device
+that exists; a running device is not touched, and what was chosen holds
+from its next start. It takes about two seconds, 256 MiB of free VRAM, and
+for a spill file 256 MiB of the disk for as long as it runs; a whole disk
+given as the spill is only read.
+
+What was chosen is written into `/etc/vroom/NAME.conf` between two marker
+lines, each with the measurement it came from. A setting written above
+those lines by hand is kept and never replaced.
+
+So far one thing is chosen: reading ahead from the spill is turned off
+where the disk takes more than 16 times as long to read 1 MiB as to read
+one page (a SATA SSD measured 24 to 1, an NVMe SSD 8 to 1). The
+compressors are timed and reported but not chosen between: on the slower
+of two machines LZ4 made four programs swapping about a tenth quicker,
+which is too little to make a rule of. `--algo lz4` and `--no-readahead`
+set either by hand.
+
 `vroomctl selftest --compress 1.5` on an RTX 4090, with test data that
 compresses 2.4x and in which one page in eight is a copy of another, so
 that it takes 2.8x less room:
